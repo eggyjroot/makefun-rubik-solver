@@ -644,12 +644,14 @@ function solveCubie(initial: Cubie, budgetNodes: number, incumbent?: number[]): 
 function solveSet(cubies: Cubie[]): number[][] {
   initTables();
   // Fixed node budgets (never the wall clock): a 10-cube set spends at
-  // most 32M search nodes, about 25 s of CPU on the reference machine,
-  // inside the 60 s graded wall with a wide margin for slower hardware
-  // (a timeout scores nothing, so the margin is worth more than the
-  // last fraction of a percent of score).
+  // most 22M search nodes, about 18 s of CPU on the reference machine.
+  // Official grade-local at 32M nodes ran 48.8-54.1 s of the 60 s wall
+  // (90% of budget, flagged wall_budget_over_half) — too close: the
+  // server sandbox (1 CPU) can run slower and the scored set is a new
+  // draw, and a timeout scores nothing. 22M keeps ~3x wall margin for
+  // ~1% of practice score (692,538 -> 684,838), worth it.
   const pass1Budget = 600000;
-  const totalPool = Math.max(16000000, cubies.length * 3200000);
+  const totalPool = Math.max(16000000, cubies.length * 2200000);
   const solutions: number[][] = new Array(cubies.length);
   let used = 0;
   for (let i = 0; i < cubies.length; i++) {
