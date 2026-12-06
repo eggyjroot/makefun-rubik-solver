@@ -9,8 +9,8 @@
 //
 // Search design (all budgeting by node counts, never the wall clock, so
 // two executions on the same set write identical bytes):
-//   - Phase 1 IDA* over twist/flip/slice coordinates with three pruning
-//     tables (twist x slice, flip x slice, twist x flip); phase 2 is an
+//   - Phase 1 IDA* over twist/flip/slice coordinates with two pruning
+//     tables (twist x slice, flip x slice); phase 2 is an
 //     optimal IDA* over corner/edge/slice permutations, memoized.
 //   - Every G1 state reached is completed immediately; the phase-2 search
 //     gets slack so a same-face merge at the phase boundary (e.g. phase 1
@@ -279,7 +279,7 @@ const SLICE_GOAL = sliceCoord(identityCubie().ep); // 494
 let twistMove: Uint16Array, flipMove: Uint16Array, sliceMove: Uint16Array;
 let cpermMove: Uint16Array, epermMove: Uint16Array, spermMove: Uint16Array;
 let cpermMove18: Uint16Array;
-let pruneTS: Int16Array, pruneFS: Int16Array, pruneTF: Int16Array;
+let pruneTS: Int16Array, pruneFS: Int16Array;
 let pruneCS: Int16Array, pruneES: Int16Array;
 let pruneCorner: Int16Array;
 let pruneCorner18: Int16Array;
@@ -392,7 +392,6 @@ function initTables(): void {
   }
   pruneTS = buildPrune(N_TWIST, N_SLICE, twistMove, sliceMove, 18, 0, SLICE_GOAL);
   pruneFS = buildPrune(N_FLIP, N_SLICE, flipMove, sliceMove, 18, 0, SLICE_GOAL);
-  pruneTF = buildPrune(N_TWIST, N_FLIP, twistMove, flipMove, 18, 0, 0);
   pruneCS = buildPrune(N_CPERM, N_SPERM, cpermMove, spermMove, 10, 0, 0);
   pruneES = buildPrune(N_EPERM, N_SPERM, epermMove, spermMove, 10, 0, 0);
   // Corner-permutation distances: under phase-2 moves (move ordering
@@ -410,7 +409,7 @@ function initTables(): void {
 // ---------------------------------------------------------------------------
 
 const h1 = (tw: number, fl: number, sl: number) =>
-  Math.max(pruneTS[tw * N_SLICE + sl], pruneFS[fl * N_SLICE + sl], pruneTF[tw * N_FLIP + fl]);
+  Math.max(pruneTS[tw * N_SLICE + sl], pruneFS[fl * N_SLICE + sl]);
 const h2 = (cp: number, ep: number, sp: number) =>
   Math.max(pruneCS[cp * N_SPERM + sp], pruneES[ep * N_SPERM + sp]);
 
@@ -434,7 +433,9 @@ const buf1Tw: Int32Array[] = [], buf1Fl: Int32Array[] = [], buf1Sl: Int32Array[]
 const buf1Cp: Int32Array[] = [];
 const buf2Key: Int32Array[] = [], buf2Move: Int32Array[] = [];
 const buf2Cp: Int32Array[] = [], buf2Ep: Int32Array[] = [], buf2Sp: Int32Array[] = [];
+const stateCp: Int32Array[] = [], stateEp: Int32Array[] = [];
 for (let d = 0; d < MAXD; d++) {
+  stateCp.push(new Int32Array(8)); stateEp.push(new Int32Array(12));
   buf1Key.push(new Int32Array(18)); buf1Move.push(new Int32Array(18));
   buf1Tw.push(new Int32Array(18)); buf1Fl.push(new Int32Array(18)); buf1Sl.push(new Int32Array(18));
   buf1Cp.push(new Int32Array(18));
@@ -442,7 +443,7 @@ for (let d = 0; d < MAXD; d++) {
   buf2Cp.push(new Int32Array(10)); buf2Ep.push(new Int32Array(10)); buf2Sp.push(new Int32Array(10));
 }
 
-let p2NodeCap = 4000;
+let p2NodeCap = 800;
 let p2StartNode = 0;
 let p2Aborted = false;
 let p2BoundaryFace = -1;
@@ -502,8 +503,7 @@ function dfs2(
 // proven lower bound on the optimal phase-2 length.
 const phase2Cache = new Map<number, { moves?: number[]; lb: number }>();
 
-function solvePhase2(cubie: Cubie, maxDepth: number, boundaryFace: number): number[] | null {
-  const cp = cpermCoord(cubie.cp), ep = epermCoord(cubie.ep), sp = spermCoord(cubie.ep);
+function solvePhase2Coords(cp: number, ep: number, sp: number, maxDepth: number, boundaryFace: number): number[] | null {
   const key = (cp * N_EPERM + ep) * N_SPERM + sp;
   const cached = phase2Cache.get(key);
   let lb = h2(cp, ep, sp);
@@ -539,15 +539,37 @@ function solvePhase2(cubie: Cubie, maxDepth: number, boundaryFace: number): numb
 // few moves; allow phase 2 to run this far past the naive bound.
 const MERGE_SLACK = 3;
 
+function rank8(p: Int32Array): number {
+  let rank = 0, used = 0;
+  for (let i = 0; i < 8; i++) {
+    const v = p[i];
+    let c = 0;
+    for (let b = 0; b < v; b++) if (!(used & (1 << b))) c++;
+    rank += c * FACT[7 - i];
+    used |= 1 << v;
+  }
+  return rank;
+}
+function rank4slice(p: Int32Array): number {
+  let rank = 0, used = 0;
+  for (let i = 0; i < 4; i++) {
+    const v = p[8 + i] - 8;
+    let c = 0;
+    for (let b = 0; b < v; b++) if (!(used & (1 << b))) c++;
+    rank += c * FACT[3 - i];
+    used |= 1 << v;
+  }
+  return rank;
+}
 function evaluateG1(path: number[], initial: Cubie): void {
-  let cubie = initial;
-  for (const m of path) cubie = applyCubieMove(cubie, MOVES[m]);
+  const depth = path.length;
+  const cp = rank8(stateCp[depth]), ep = rank8(stateEp[depth]), sp = rank4slice(stateEp[depth]);
   const bestLen = best ? best.length : Infinity;
-  const h2v = h2(cpermCoord(cubie.cp), epermCoord(cubie.ep), spermCoord(cubie.ep));
+  const h2v = h2(cp, ep, sp);
   if (path.length + h2v - MERGE_SLACK >= bestLen) return;
   const maxD2 = best ? bestLen - 1 - path.length + MERGE_SLACK : 18;
   const boundaryFace = path.length > 0 ? MOVE_FACE(path[path.length - 1]) : -1;
-  const p2 = solvePhase2(cubie, maxD2, boundaryFace);
+  const p2 = solvePhase2Coords(cp, ep, sp, maxD2, boundaryFace);
   if (p2) {
     const total = simplifyMoves([...path, ...p2]);
     if (!best || total.length < best.length) best = total;
@@ -600,7 +622,12 @@ function dfs1(
     tws[j] = ntw; fls[j] = nfl; sls[j] = nsl;
     cps[j] = ncpc;
   }
+  const curCp = stateCp[depth], curEp = stateEp[depth];
+  const nxtCp = stateCp[depth + 1], nxtEp = stateEp[depth + 1];
   for (let i = 0; i < n; i++) {
+    const mv = MOVES[moves[i]];
+    for (let j = 0; j < 8; j++) nxtCp[j] = curCp[mv.cp[j]];
+    for (let j = 0; j < 12; j++) nxtEp[j] = curEp[mv.ep[j]];
     path.push(moves[i]);
     dfs1(tws[i], fls[i], sls[i], cps[i], depthRem - 1, MOVE_FACE(moves[i]), path, initial, depth + 1);
     path.pop();
@@ -617,6 +644,8 @@ function solveCubie(initial: Cubie, budgetNodes: number, incumbent?: number[]): 
   const tw = twistCoord(initial.co), fl = flipCoord(initial.eo), sl = sliceCoord(initial.ep);
   const cpc = cpermCoord(initial.cp);
   const startH = h1(tw, fl, sl);
+  for (let j = 0; j < 8; j++) stateCp[0][j] = initial.cp[j];
+  for (let j = 0; j < 12; j++) stateEp[0][j] = initial.ep[j];
   let budget = budgetNodes;
   let totalNodes = 0;
   for (;;) {
@@ -644,14 +673,14 @@ function solveCubie(initial: Cubie, budgetNodes: number, incumbent?: number[]): 
 function solveSet(cubies: Cubie[]): number[][] {
   initTables();
   // Fixed node budgets (never the wall clock): a 10-cube set spends at
-  // most 22M search nodes, about 18 s of CPU on the reference machine.
-  // Official grade-local at 32M nodes ran 48.8-54.1 s of the 60 s wall
-  // (90% of budget, flagged wall_budget_over_half) — too close: the
-  // server sandbox (1 CPU) can run slower and the scored set is a new
-  // draw, and a timeout scores nothing. 22M keeps ~3x wall margin for
-  // ~1% of practice score (692,538 -> 684,838), worth it.
+  // most 14M search nodes. The phase-2 cap of 800 nodes per G1 state
+  // keeps aborted phase-2 proofs cheap so the pool explores far more
+  // phase-1 paths; incremental cubie state and the two-table phase-1
+  // heuristic keep wall time low. The final set is a fresh draw that
+  // can run slower, so the pool is calibrated to finish within about
+  // a third of the 60 s graded wall (a timeout scores nothing).
   const pass1Budget = 600000;
-  const totalPool = Math.max(16000000, cubies.length * 2200000);
+  const totalPool = Math.max(14000000, cubies.length * 1400000);
   const solutions: number[][] = new Array(cubies.length);
   let used = 0;
   for (let i = 0; i < cubies.length; i++) {
