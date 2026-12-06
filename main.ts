@@ -9,7 +9,7 @@
 //
 // Flags: --selftest runs internal verification (random scrambles).
 
-import { readFileSync, existsSync, readdirSync } from "node:fs";
+import { readFileSync, existsSync, readdirSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 // ---------------------------------------------------------------------------
@@ -385,7 +385,7 @@ function moveAllowed(face: number, prevFace: number): boolean {
   return true;
 }
 
-let deadline = 0;
+let nodeBudget = 0;
 let aborted = false;
 let nodeCount = 0;
 let best: number[] | null = null;
@@ -398,7 +398,7 @@ function dfs2(
     if (cp === 0 && ep === 0 && sp === 0) { out.push(...path); return true; }
     return false;
   }
-  if ((++nodeCount & 0x3fff) === 0 && Date.now() > deadline) { aborted = true; return false; }
+  if ((++nodeCount & 0x3fff) === 0 && nodeCount > nodeBudget) { aborted = true; return false; }
   const cands: [number, number, number, number, number][] = [];
   for (let i = 0; i < 10; i++) {
     const m = P2_MOVES[i];
@@ -447,7 +447,7 @@ function dfs1(
   prevFace: number, path: number[], initial: Cubie,
 ): void {
   if (aborted) return;
-  if ((++nodeCount & 0x3fff) === 0 && Date.now() > deadline) { aborted = true; return; }
+  if ((++nodeCount & 0x3fff) === 0 && nodeCount > nodeBudget) { aborted = true; return; }
   const h = h1(tw, fl, sl);
   if (h > depthRem) return;
   if (best && path.length + pruneCorner18[cpc] >= best.length) return;
@@ -485,14 +485,14 @@ function dfs1(
   }
 }
 
-function solveCubie(initial: Cubie, budgetMs: number): number[] {
+function solveCubie(initial: Cubie, budgetNodes: number): number[] {
   initTables();
   const tw = twistCoord(initial.co), fl = flipCoord(initial.eo), sl = sliceCoord(initial.ep);
   const cpc = cpermCoord(initial.cp);
   const startH = h1(tw, fl, sl);
-  let budget = budgetMs;
+  let budget = budgetNodes;
   for (;;) {
-    deadline = Date.now() + budget;
+    nodeBudget = budget;
     aborted = false;
     nodeCount = 0;
     best = null;
@@ -505,7 +505,7 @@ function solveCubie(initial: Cubie, budgetMs: number): number[] {
     if (best) return best;
     // No solution inside the budget (should not happen for valid cubes):
     // retry with a larger budget rather than failing.
-    budget = Math.max(budget * 4, 5000);
+    budget = Math.max(budget * 4, 2000000);
   }
 }
 
@@ -580,9 +580,9 @@ function cubieToFacelet(cubie: Cubie): string {
   return f.join("");
 }
 
-function solveFacelet(facelet: string, budgetMs: number): string {
+function solveFacelet(facelet: string, budgetNodes: number): string {
   const cubie = faceletToCubie(facelet);
-  const moves = solveCubie(cubie, budgetMs);
+  const moves = solveCubie(cubie, budgetNodes);
   return moves.map(moveName).join(" ");
 }
 
@@ -612,7 +612,7 @@ function selftest(): void {
   for (let r = 0; r < 6; r++) s = applyMovesToCubie(s, sexy);
   console.log("(R U R' U') x6 identity:", isSolved(s));
   // Facelet round-trip on a scramble.
-  const budget = Number(process.env.RUBIK_BUDGET_MS ?? 1500);
+  const budget = Number(process.env.RUBIK_BUDGET_NODES ?? 1500000);
   let rngState = 123456789;
   const rnd = () => (rngState = (rngState * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
   const N = Number(process.env.RUBIK_TEST_N ?? 20);
@@ -645,7 +645,7 @@ function selftest(): void {
   const elapsed = Date.now() - t0;
   console.log(
     `summary: n=${N} allVerified=${allOk} avgLen=${(totalLen / N).toFixed(2)} maxLen=${maxLen} ` +
-    `totalMs=${elapsed} perCubeMs=${(elapsed / N).toFixed(1)} budgetMs=${budget}`,
+    `totalMs=${elapsed} perCubeMs=${(elapsed / N).toFixed(1)} budgetNodes=${budget}`,
   );
 }
 
@@ -696,22 +696,32 @@ function gatherInputs(): string[] {
 
 function main(): void {
   if (process.argv.includes("--selftest")) { selftest(); return; }
+  // Deterministic work budget: node counts, never the wall clock, so two
+  // executions on the same set produce byte-identical output.
+  const budget = Number(process.env.RUBIK_BUDGET_NODES ?? 1500000);
+  const inputDir = process.env.MAKEFUN_INPUT_DIR ?? "/input";
+  const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
+  let ids: string[] = [];
+  try {
+    ids = readdirSync(inputDir).filter((id) => existsSync(join(inputDir, id, "cube.txt"))).sort();
+  } catch { ids = []; }
+  if (ids.length > 0) {
+    for (const id of ids) {
+      const facelet = extractFacelets(readFileSync(join(inputDir, id, "cube.txt"), "utf8"))[0] ?? "";
+      let solution = "";
+      try { solution = solveFacelet(facelet, budget); } catch { solution = ""; }
+      mkdirSync(join(outputDir, id), { recursive: true });
+      writeFileSync(join(outputDir, id, "solution.txt"), solution + "\n");
+    }
+    return;
+  }
   const inputs = gatherInputs();
   if (inputs.length === 0) {
     console.error("no cube instances found (argv, stdin, or cube.txt)");
     process.exit(1);
   }
-  // Adaptive per-cube budget: spend up to ~52 s of wall clock across the
-  // whole set (graded runs allow 60 s), divided by the cubes still to
-  // solve, clamped to [800, 4500] ms. RUBIK_BUDGET_MS overrides.
-  const envBudget = process.env.RUBIK_BUDGET_MS ? Number(process.env.RUBIK_BUDGET_MS) : null;
-  const t0 = Date.now();
   const out: string[] = [];
-  for (let i = 0; i < inputs.length; i++) {
-    const remaining = 52000 - (Date.now() - t0);
-    const adaptive = Math.max(800, Math.min(4500, Math.floor(remaining / (inputs.length - i))));
-    out.push(solveFacelet(inputs[i], envBudget ?? adaptive));
-  }
+  for (const input of inputs) out.push(solveFacelet(input, budget));
   process.stdout.write(out.join("\n") + "\n");
 }
 
