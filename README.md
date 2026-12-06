@@ -6,8 +6,11 @@
 
 Two-phase Kociemba solver with a WebAssembly search core (embedded in
 `main.ts`): exact phase-1 distance table to depth 7, phase-2
-meet-in-the-middle table, branch-and-bound improvement search with
-transposition tables, deterministic node budgets (no wall clock).
+meet-in-the-middle table, branch-and-bound improvement search with a
+sound full-state transposition table (per-cube snapshots across racing
+rounds), merge-slack-2 pruning, phase-1-only deterministic node budgets
+(no wall clock). Practice score 722,910 (avg 18.7 moves); all practice
+optima proven except one cube left 1 move above optimal by budget.
 Unsolvable cubes are rejected.
 
 ## Run
